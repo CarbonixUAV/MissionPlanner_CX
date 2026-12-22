@@ -18,6 +18,7 @@ using MissionPlanner.GCSViews.ConfigurationView;
 using System.Linq;
 using System.Text.RegularExpressions;
 using Carbonix.CAS;
+using Carbonix.Edge;
 using Carbonix.GDL90;
 using Carbonix.UI;
 using Carbonix.MapTiles;
@@ -73,6 +74,9 @@ namespace Carbonix
 
         // Click-to-drop pin and mouse ruler on the flight map
         MapPinTool _mappin;
+
+        // CX Edge status block in the main menu
+        EdgeCoordinator _edge;
 
         public override bool Init() { return true; }
 
@@ -166,6 +170,19 @@ namespace Carbonix
                 MissionPlanner.GCSViews.FlightData.myhud,
                 Host.FDGMapControl);
 
+            // CX Edge (aircraft RPi) health and shutdown in the main menu, alerting through the CAS
+            if (!string.IsNullOrWhiteSpace(settings.edge_api_url))
+            {
+                try
+                {
+                    _edge = new EdgeCoordinator(Host, _cas.AlertManager, settings.edge_api_url, settings.edge_uplinks);
+                }
+                catch (Exception ex)
+                {
+                    log.Error("CX Edge monitor setup failed", ex);
+                }
+            }
+
             // Disable the built-in STATUSTEXT TTS, since the CAS handles it
             Host.config["severity"] = "0";
 
@@ -176,6 +193,8 @@ namespace Carbonix
 
         public override bool Exit()
         {
+            // First, so a poll in flight cannot raise alerts into a disposed CAS
+            _edge?.Dispose();
             _cas?.Dispose();
             _warningEngine?.Dispose();
             _maptiles?.Dispose();

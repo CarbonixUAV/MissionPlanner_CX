@@ -28,6 +28,10 @@ namespace Carbonix
         public List<string> gdl90_icaos;
         public List<string> gdl90_callsigns;
 
+        // carbonix-edge API on the aircraft RPi; empty hides the CX Edge block
+        public string edge_api_url;
+        public Dictionary<string, string> edge_uplinks;
+
         public GeneralSettings()
         {
             velz_unit = VelZUnits.meters_per_second;
@@ -120,6 +124,17 @@ namespace Carbonix
             {
                 "CXRPAS1",
                 "CXRPAS2",
+            };
+
+            // Reached over the OpenVPN
+            edge_api_url = "http://192.168.1.10:8080";
+            // The RPi's default gateway says which uplink it is using. These match the
+            // net_gateways in carbonix-edge's config_rpi.json.
+            edge_uplinks = new Dictionary<string, string>()
+            {
+                { "192.168.1.1", "Starlink" },
+                { "192.168.1.2", "LTE1" },
+                { "192.168.1.3", "LTE2" },
             };
         }
     }
