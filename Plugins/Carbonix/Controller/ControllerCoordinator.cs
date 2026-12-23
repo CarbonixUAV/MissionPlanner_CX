@@ -26,12 +26,44 @@ namespace Carbonix.Controller
         readonly ControllerStatusControl _control;
         readonly ToolStripControlHost _menuItem;
         RcViewerForm _viewer;
+        // Mission Planner's config key for the last auto connect setting
+        const string AutoConnectKey = "carbonix_controller_autoconnect";
+        bool _savedAutoConnect;
         ControllerView _lastView = new ControllerView();
+        readonly OtherGcsRc _otherGcs;
+        readonly ControllerCheck _check;
+        readonly Timer _checkTimer = new Timer { Interval = 100 };
+        System.Collections.Generic.List<AttachedController> _available = new System.Collections.Generic.List<AttachedController>();
 
         public ControllerCoordinator(PluginHost host, GeneralSettings settings)
         {
             _host = host;
-            _manager = new ControllerManager(() => host.comPort, settings.joystick_profiles, settings.joystick_autoconnect);
+            _savedAutoConnect = host.config.ContainsKey(AutoConnectKey)
+                ? host.config.GetBoolean(AutoConnectKey)
+                : settings.joystick_autoconnect;
+            _manager = new ControllerManager(() => host.comPort, settings.joystick_profiles, _savedAutoConnect);
+            _otherGcs = new OtherGcsRc(() => host.comPort);
+            _check = new ControllerCheck(() => host.comPort, _manager, _otherGcs);
+            _manager.ConnectGate = _check.ConnectBlock;
+
+            // On the UI thread, quick enough to catch a stick flicked to its end. Only
+            // while someone is looking or a handover needs it, so the controller isn't
+            // held open twice for nothing.
+            _checkTimer.Tick += (s, e) =>
+            {
+                try
+                {
+                    if ((_viewer != null && !_viewer.IsDisposed) || _otherGcs.Active)
+                        _check.Update(_available);
+                    else
+                        _check.Idle();
+                }
+                catch (Exception ex)
+                {
+                    log.Error("Controller check failed", ex);
+                }
+            };
+            _checkTimer.Start();
 
             var menu = host.MainForm.MainMenu;
             // The menu hides an item taller than the space inside its padding
@@ -93,6 +125,8 @@ namespace Carbonix.Controller
             {
                 var devices = ControllerDevice.Attached();
                 _manager.Tick(devices);
+                _otherGcs.Tick(_manager.Connected);
+                SaveAutoConnect();
                 Refresh(devices);
             }
             catch (Exception ex)
@@ -186,7 +220,7 @@ namespace Carbonix.Controller
         {
             if (_viewer == null || _viewer.IsDisposed)
             {
-                _viewer = new RcViewerForm(_host, _manager);
+                _viewer = new RcViewerForm(_host, _manager, _check);
                 _viewer.ConnectClicked += (s, e) => OnConnectClicked();
                 _viewer.SwitchTo += (s, controller) => OnSwitchTo(controller);
                 _viewer.ShowState(_lastView);
@@ -201,10 +235,12 @@ namespace Carbonix.Controller
         ControllerView BuildView(System.Collections.Generic.IList<ControllerDevice> devices)
         {
             var attached = _manager.Attached(devices);
+            _available = attached;
+            var block = attached.Count > 0 && !_manager.Connected ? _check.ConnectBlock(attached[0], false) : null;
             var view = new ControllerView
             {
                 AutoConnect = _manager.AutoConnect,
-                CanConnect = attached.Count > 0,
+                CanConnect = attached.Count > 0 && block == null,
             };
 
             var active = _manager.Active;
@@ -252,6 +288,10 @@ namespace Carbonix.Controller
                 view.Status = "";
                 view.Tip = "No controller plugged in";
             }
+            if (block != null)
+            {
+                view.Tip += "\nNot connecting: " + block;
+            }
             if (!view.Connected && _manager.ConnectProblem != null)
             {
                 view.Tip += "\n" + _manager.ConnectProblem;
@@ -260,6 +300,17 @@ namespace Carbonix.Controller
             view.Devices = devices.Select(d => d.ToString()).ToList();
             view.Available = attached;
             return view;
+        }
+
+        // Disconnecting turns auto connect off as well as the box, so this follows the
+        // manager. Mission Planner writes its config out when it closes.
+        void SaveAutoConnect()
+        {
+            if (_manager.AutoConnect != _savedAutoConnect)
+            {
+                _savedAutoConnect = _manager.AutoConnect;
+                _host.config[AutoConnectKey] = _savedAutoConnect.ToString();
+            }
         }
 
         static string Ago(TimeSpan t)
@@ -271,6 +322,13 @@ namespace Carbonix.Controller
 
         public void Dispose()
         {
+            SaveAutoConnect();
+            _control.BeginInvokeIfRequired(() =>
+            {
+                _checkTimer.Dispose();
+                _check.Dispose();
+            });
+            _otherGcs.Dispose();
             _viewer?.BeginInvokeIfRequired(() => _viewer.Close());
             try
             {

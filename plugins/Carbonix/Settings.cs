@@ -4,7 +4,6 @@ using Newtonsoft.Json.Converters;
 using System;
 using System.Collections.Generic;
 using System.Drawing;
-using System.Linq;
 
 namespace Carbonix
 {
@@ -89,14 +88,16 @@ namespace Carbonix
                 "GoogleTerrainMapProvider",
                 "EmptyProvider"
             };
-            joystick_autoconnect = true;
+            // Only the default for a new install: after that the last setting is kept
+            // in Mission Planner's config
+            joystick_autoconnect = false;
             // Matched on the controller's USB product string, or the name Windows
             // reports when that can't be read. When more than one is plugged in,
             // auto connect takes the first in this list.
             joystick_profiles = new List<JoystickProfile>()
             {
                 new JoystickProfile() { name = "GX12", device = "Radiomaster GX12 Joystick", axes = GroundControllerAxes() },
-                new JoystickProfile() { name = "vJoy", device = "vJoy - Virtual Joystick", sim_only = true, axes = SticksOnly() },
+                new JoystickProfile() { name = "vJoy", device = "vJoy - Virtual Joystick", sim_only = true, axes = VJoyAxes() },
             };
             /*
             It is shockingly difficult to handle this API key the "right way" in
@@ -149,10 +150,18 @@ namespace Carbonix
             };
         }
 
-        // For SITL, where modes are changed from the GCS
-        static List<JoystickAxisMap> SticksOnly()
+        // Sticks only, as modes are changed from the GCS in SITL. Throttle is on Rx
+        // because the vJoy feeder starts Rx at its bottom and Z at its middle, so only
+        // the throttle needs touching for an engine run-up.
+        static List<JoystickAxisMap> VJoyAxes()
         {
-            return GroundControllerAxes().Where(a => a.channel <= 4).ToList();
+            return new List<JoystickAxisMap>()
+            {
+                new JoystickAxisMap() { channel = 1, axis = nameof(joystickaxis.X) },
+                new JoystickAxisMap() { channel = 2, axis = nameof(joystickaxis.Y), reverse = true },
+                new JoystickAxisMap() { channel = 3, axis = nameof(joystickaxis.Rx) },
+                new JoystickAxisMap() { channel = 4, axis = nameof(joystickaxis.Z) },
+            };
         }
     }
 

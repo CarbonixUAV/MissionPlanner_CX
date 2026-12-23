@@ -50,6 +50,23 @@ namespace Carbonix.Controller
         }
 
         /// <summary>
+        /// Polls the controller and works out the PWM each mapped channel would send, as
+        /// the joystick thread does, without sending anything. Indexed by channel, 0
+        /// where unmapped. For a controller that is opened but not started.
+        /// </summary>
+        public int[] ReadChannels()
+        {
+            state = GetCurrentState();
+            var pwm = new int[JoyChannels.Length];
+            for (int ch = 1; ch < JoyChannels.Length; ch++)
+            {
+                if (JoyChannels[ch].axis != joystickaxis.None)
+                    pwm[ch] = pickchannel(ch, JoyChannels[ch].axis, JoyChannels[ch].reverse, JoyChannels[ch].expo);
+            }
+            return pwm;
+        }
+
+        /// <summary>
         /// Stops the joystick thread and waits for it to finish its last poll, so the
         /// device can be disposed without the thread still using it.
         /// </summary>

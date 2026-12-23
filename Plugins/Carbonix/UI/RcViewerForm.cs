@@ -1,7 +1,4 @@
 using Carbonix.Controller;
-using MissionPlanner;
-using MissionPlanner.ArduPilot;
-using MissionPlanner.Joystick;
 using MissionPlanner.Plugin;
 using MissionPlanner.Utilities;
 using System;
@@ -10,23 +7,20 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.Linq;
-using System.Reflection;
 using System.Windows.Forms;
 
 namespace Carbonix.UI
 {
     /// <summary>
-    /// Shows what the controller is sending and what the aircraft makes of it: the
-    /// sticks, each mapped channel against the aircraft's RC_CHANNELS, the 3-position
-    /// mode switch against the mode flown, and the mode switch retrigger. Read only: the
-    /// mapping lives in CarbonixSettings.json.
+    /// The controller against the aircraft's RC: the sticks, each mapped channel, the
+    /// 3-position mode switch and its retrigger, whether or not the controller is
+    /// connected. With another ground station sending RC it is the handover check,
+    /// every channel matching before Connect is allowed. Otherwise it is the preflight
+    /// control check, ticking off each stick at both ends and each mode as the aircraft
+    /// follows. Read only: the mapping lives in CarbonixSettings.json.
     /// </summary>
     public class RcViewerForm : Form
     {
-        // ArduPilot's flight mode switch boundaries, in µs
-        static readonly int[] ModeBounds = { 900, 1231, 1361, 1491, 1621, 1750, 2100 };
-        const int RetriggerOption = 96;
-
         static readonly Color Blue = Color.FromArgb(88, 166, 255);
         static readonly Color BlueFill = Color.FromArgb(31, 58, 92);
         static readonly Color AmberFill = Color.FromArgb(70, 54, 20);
@@ -36,35 +30,30 @@ namespace Carbonix.UI
         static readonly Color RedFill = Color.FromArgb(74, 31, 33);
         static readonly Color RedText = Color.FromArgb(255, 179, 181);
 
-        static readonly FieldInfo[] OverrideFields = Enumerable.Range(0, 19)
-            .Select(n => typeof(CurrentState).GetField("rcoverridech" + n)).ToArray();
-        static readonly PropertyInfo[] RcInProperties = Enumerable.Range(0, 19)
-            .Select(n => typeof(CurrentState).GetProperty("ch" + n + "in")).ToArray();
-
-        readonly PluginHost _host;
         readonly ControllerManager _manager;
+        readonly ControllerCheck _check;
         readonly Label _title = new Label();
-        readonly Label _detail = new Label();
         readonly Label _warning = new Label();
         readonly MissionPlanner.Controls.MyButton _connect = new MissionPlanner.Controls.MyButton();
         readonly ContextMenuStrip _controllers = new ContextMenuStrip();
         readonly BufferedPanel _body = new BufferedPanel();
-        readonly Label _footer = new Label();
         readonly Timer _timer = new Timer { Interval = 100 };
+        readonly Font _titleFont = new Font("Segoe UI", 12f, FontStyle.Bold);
         readonly Font _small = new Font("Segoe UI", 8f, FontStyle.Bold);
         readonly Font _text = new Font("Segoe UI", 9.5f);
         readonly Font _bold = new Font("Segoe UI", 9.5f, FontStyle.Bold);
         readonly Font _big = new Font("Segoe UI", 11f, FontStyle.Bold);
         ControllerView _view = new ControllerView();
+        Rectangle _restartBounds;
 
         public event EventHandler ConnectClicked;
         /// <summary>Raised when another plugged-in controller is picked from the title.</summary>
         public event EventHandler<AttachedController> SwitchTo;
 
-        public RcViewerForm(PluginHost host, ControllerManager manager)
+        public RcViewerForm(PluginHost host, ControllerManager manager, ControllerCheck check)
         {
-            _host = host;
             _manager = manager;
+            _check = check;
 
             Text = "RC viewer";
             ClientSize = new Size(980, 500);
@@ -75,13 +64,11 @@ namespace Carbonix.UI
             ForeColor = ThemeManager.TextColor;
             Font = _text;
 
-            _title.Font = new Font("Segoe UI", 12f, FontStyle.Bold);
+            _title.Font = _titleFont;
             _title.AutoSize = true;
             _title.Location = new Point(14, 10);
             _title.Cursor = Cursors.Hand;
             _title.Click += (s, e) => ShowControllerMenu();
-            _detail.AutoSize = true;
-            _detail.Location = new Point(16, 36);
             _connect.Size = new Size(110, 30);
             _connect.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             _connect.Location = new Point(ClientSize.Width - 126, 14);
@@ -91,22 +78,20 @@ namespace Carbonix.UI
             _warning.Font = _bold;
             _warning.Padding = new Padding(8, 0, 8, 0);
             _warning.TextAlign = ContentAlignment.MiddleLeft;
-            _warning.Bounds = new Rectangle(14, 64, ClientSize.Width - 28, 30);
+            _warning.Bounds = new Rectangle(14, 50, ClientSize.Width - 28, 30);
             _warning.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
 
             _body.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
             _body.Paint += PaintBody;
+            _body.MouseClick += (s, e) =>
+            {
+                if (_restartBounds.Contains(e.Location))
+                    _check.Reset();
+            };
+            _body.MouseMove += (s, e) => _body.Cursor = _restartBounds.Contains(e.Location) ? Cursors.Hand : Cursors.Default;
 
-            _footer.AutoSize = false;
-            _footer.Text = "Mapping from CarbonixSettings.json, read only. Labels from the aircraft's parameters. Controller buttons are locked out.";
-            _footer.TextAlign = ContentAlignment.MiddleLeft;
-            _footer.Bounds = new Rectangle(14, ClientSize.Height - 28, ClientSize.Width - 28, 24);
-            _footer.Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
-
-            Controls.AddRange(new Control[] { _title, _detail, _connect, _warning, _body, _footer });
+            Controls.AddRange(new Control[] { _title, _connect, _warning, _body });
             ThemeManager.ApplyThemeTo(this);
-            _footer.ForeColor = Muted;
-            _detail.ForeColor = Muted;
 
             _timer.Tick += (s, e) => _body.Invalidate();
             _timer.Start();
@@ -127,20 +112,15 @@ namespace Carbonix.UI
 
         void LayoutBody()
         {
-            int top = _warning.Visible ? _warning.Bottom + 6 : 64;
-            _body.Bounds = new Rectangle(0, top, ClientSize.Width, _footer.Top - top - 4);
+            int top = _warning.Visible ? _warning.Bottom + 6 : 50;
+            _body.Bounds = new Rectangle(0, top, ClientSize.Width, ClientSize.Height - top);
         }
 
         public void ShowState(ControllerView view)
         {
             _view = view;
-            var active = _manager.Active;
             _title.Text = view.Name + "  \u25BE";
             _title.ForeColor = view.Connected ? ForeColor : Muted;
-            _detail.Text = active != null
-                ? active.Device + (active.Profile == _manager.Profiles.FirstOrDefault() ? " · default profile" : " · not the default profile")
-                : view.Devices.Count > 0 ? "Plugged in: " + string.Join(", ", view.Devices) : "Nothing plugged in";
-
             ControllerStatusControl.StyleConnectButton(_connect, view, BackColor);
 
             _warning.Visible = view.Warning != null;
@@ -176,96 +156,7 @@ namespace Carbonix.UI
             _controllers.Show(_title, new Point(0, _title.Height));
         }
 
-        // --- Aircraft parameters -----------------------------------------------------
-
-        double? Param(string name)
-        {
-            try
-            {
-                var p = _host.comPort?.MAV?.param;
-                if (p != null && p.ContainsKey(name))
-                    return (float)p[name];
-            }
-            catch
-            {
-                // A param list being refreshed
-            }
-            return null;
-        }
-
-        int Channel(string param, int fallback) => (int)(Param(param) ?? fallback);
-
-        string FunctionOf(int ch)
-        {
-            if (ch == Channel("RCMAP_ROLL", 1)) return "Roll";
-            if (ch == Channel("RCMAP_PITCH", 2)) return "Pitch";
-            if (ch == Channel("RCMAP_THROTTLE", 3)) return "Throttle";
-            if (ch == Channel("RCMAP_YAW", 4)) return "Yaw";
-            if (ch == Channel("FLTMODE_CH", 8)) return "Flight mode";
-            var option = Param($"RC{ch}_OPTION");
-            if (option == RetriggerOption || (option == null && ch == RetriggerChannel())) return "Mode re-read";
-            if (option > 0) return "Option " + option;
-            return "-";
-        }
-
-        int RetriggerChannel()
-        {
-            for (int ch = 1; ch <= 16; ch++)
-                if (Param($"RC{ch}_OPTION") == RetriggerOption) return ch;
-            return 9;
-        }
-
-        // --- Live values -------------------------------------------------------------
-
-        bool Live => _manager.Connected;
-        bool Linked => _host.comPort?.BaseStream?.IsOpen ?? false;
-
-        int Sent(int ch) => Live && ch < OverrideFields.Length ? Convert.ToInt32(OverrideFields[ch]?.GetValue(_host.cs) ?? 0) : 0;
-
-        int Aircraft(int ch) => Linked && ch < RcInProperties.Length ? Convert.ToInt32(RcInProperties[ch]?.GetValue(_host.cs) ?? 0) : 0;
-
         static float Norm(int pwm) => pwm <= 0 ? 0 : Math.Max(-1, Math.Min(1, (pwm - 1500) / 500f));
-
-        class ModePosition
-        {
-            public string Mode;
-            public int Lo, Hi;
-            public List<int> Slots = new List<int>();
-        }
-
-        /// <summary>
-        /// FLTMODE1-6, with neighbouring slots that fly the same mode merged: the
-        /// switch has 3 positions, the parameters 6 slots.
-        /// </summary>
-        List<ModePosition> ModePositions()
-        {
-            var names = MissionPlanner.ArduPilot.Common.getModesList(Firmwares.ArduPlane).ToDictionary(k => k.Key, k => k.Value);
-            var list = new List<ModePosition>();
-            for (int i = 0; i < 6; i++)
-            {
-                var number = Param("FLTMODE" + (i + 1));
-                if (number == null) return null;
-                string mode = names.TryGetValue((int)number, out var n) ? n : "Mode " + number;
-                var last = list.LastOrDefault();
-                if (last != null && last.Mode == mode)
-                {
-                    last.Hi = ModeBounds[i + 1] - 1;
-                    last.Slots.Add(i);
-                }
-                else
-                {
-                    list.Add(new ModePosition { Mode = mode, Lo = ModeBounds[i], Hi = ModeBounds[i + 1] - 1, Slots = { i } });
-                }
-            }
-            return list;
-        }
-
-        static int SlotOf(int pwm)
-        {
-            for (int i = 0; i < 6; i++)
-                if (pwm < ModeBounds[i + 1]) return i;
-            return 5;
-        }
 
         // --- Drawing -----------------------------------------------------------------
 
@@ -275,80 +166,98 @@ namespace Carbonix.UI
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
+            var s = _check.State;
             const int left = 16;
             int rightX = 380;
             int rightW = _body.Width - rightX - 16;
+            ChannelCheck Ch(int channel) => s.Channels.FirstOrDefault(c => c.Channel == channel);
+            int Sent(int channel) => Ch(channel)?.Sent ?? 0;
+            // Drawn from the PWM sent, as a standard radio would make it, so a stick that
+            // moves its dot the wrong way is sending the wrong way
+            float StickAt(int channel) => Norm(Sent(channel));
 
-            // Sticks
+            // Sticks, by the aircraft's RCMAP
             Heading(g, "STICKS", left, 4);
-            int yaw = Channel("RCMAP_YAW", 4), thr = Channel("RCMAP_THROTTLE", 3);
-            int roll = Channel("RCMAP_ROLL", 1), pitch = Channel("RCMAP_PITCH", 2);
-            Stick(g, new Rectangle(left, 26, 160, 160), Norm(Sent(yaw)), Norm(Sent(thr)), $"Yaw · Throttle (CH{yaw} · CH{thr})");
-            Stick(g, new Rectangle(left + 180, 26, 160, 160), Norm(Sent(roll)), -Norm(Sent(pitch)), $"Roll · Pitch (CH{roll} · CH{pitch})");
+            int roll = ChannelFor(s, "Roll", 1), pitch = ChannelFor(s, "Pitch", 2);
+            int thr = ChannelFor(s, "Throttle", 3), yaw = ChannelFor(s, "Yaw", 4);
+            Stick(g, s, new Rectangle(left, 26, 160, 160), StickAt(yaw), StickAt(thr), $"Yaw · Throttle (CH{yaw} · CH{thr})");
+            Stick(g, s, new Rectangle(left + 180, 26, 160, 160), StickAt(roll), StickAt(pitch), $"Roll · Pitch (CH{roll} · CH{pitch})");
 
-            // The mode switch and retrigger only show for a controller that drives them
-            var axes = (_manager.Active?.Profile ?? _manager.Profiles.FirstOrDefault())?.axes ?? new List<JoystickAxisMap>();
-            int rt = RetriggerChannel();
-            int modeCh = Channel("FLTMODE_CH", 8);
-            bool hasRetrigger = axes.Any(a => a.channel == rt);
-            bool hasModeSwitch = axes.Any(a => a.channel == modeCh);
-
-            // Retrigger
-            if (hasRetrigger)
+            // Retrigger, for a controller that drives it: one line, on or off, ticked
+            // in preflight once it has gone both ways with the aircraft following
+            int checkY = 222;
+            var rt = Ch(s.RetriggerChannel);
+            if (rt != null)
             {
-            int rtPwm = Sent(rt);
-            bool rtHigh = Live && rtPwm >= 1800;
-            var rtBox = new Rectangle(left, 222, 340, 92);
-            Box(g, rtBox, Panel, rtHigh ? Blue : Line);
-            DrawText(g, $"RETRIGGER · CH{rt}", _small, Muted, rtBox.X + 10, rtBox.Y + 8);
-            DrawText(g, !Live ? "--" : rtHigh ? "HIGH · re-read sent" : "Low", _big, rtHigh ? Blue : ForeColor, rtBox.X + 10, rtBox.Y + 24);
-            using (var b = new SolidBrush(Muted))
-                g.DrawString($"RC{rt}_OPTION 96: going high makes the aircraft re-read the mode switch.", _text, b,
-                    new RectangleF(rtBox.X + 10, rtBox.Y + 50, rtBox.Width - 20, 40));
+                bool on = s.HasInput && rt.Sent >= 1800;
+                bool works = !s.Handover && rt.Checked;
+                var box = new Rectangle(left, 222, 340, 34);
+                Box(g, box, Panel, on ? Blue : Line);
+                DrawText(g, works ? "RETRIGGER  ✓" : "RETRIGGER", _small, works ? GreenText : Muted, box.X + 10, box.Y + 10);
+                string state = !s.HasInput ? "--" : on ? "On" : "Off";
+                var size = g.MeasureString(state, _bold);
+                DrawText(g, state, _bold, on ? Blue : ForeColor, (int)(box.Right - 10 - size.Width), box.Y + 7);
+                checkY = box.Bottom + 12;
             }
 
+            DrawCheck(g, s, new Rectangle(left, checkY, 340, 110));
+
             // Channels
-            Heading(g, "CHANNELS", rightX, 4);
-            int[] colX = { rightX, rightX + 44, rightX + 170, rightX + 270, rightX + rightW - 150, rightX + rightW - 70 };
-            int barW = colX[4] - colX[3] - 16;
-            string[] heads = { "CH", "FUNCTION", "SOURCE", "SENT", "PWM", "AIRCRAFT" };
+            Heading(g, s.Handover ? "CHANNELS · HANDOVER" : "CHANNELS · PREFLIGHT CHECK", rightX, 4);
+            int[] colX = { rightX, rightX + 40, rightX + 150, rightX + 240, rightX + rightW - 200, rightX + rightW - 130, rightX + rightW - 50 };
+            int barW = colX[4] - colX[3] - 14;
+            string[] heads = { "CH", "FUNCTION", "SOURCE", s.Connected ? "SENT" : "CONTROLLER", "PWM", "AIRCRAFT", s.Handover ? "" : "CHECK" };
             for (int i = 0; i < heads.Length; i++)
                 DrawText(g, heads[i], _small, Muted, colX[i], 26);
             int y = 46;
-            foreach (var axis in axes.OrderBy(a => a.channel))
+            foreach (var c in s.Channels)
             {
-                int sent = Sent(axis.channel), ac = Aircraft(axis.channel);
-                DrawText(g, axis.channel.ToString(), _bold, ForeColor, colX[0], y);
-                DrawText(g, FunctionOf(axis.channel), _text, ForeColor, colX[1], y);
-                DrawText(g, axis.axis + (axis.reverse ? " · reversed" : ""), _text, ForeColor, colX[2], y);
+                DrawText(g, c.Channel.ToString(), _bold, ForeColor, colX[0], y);
+                DrawText(g, c.Function, _text, ForeColor, colX[1], y);
+                DrawText(g, c.Source, _text, ForeColor, colX[2], y);
                 var bar = new Rectangle(colX[3], y + 5, barW, 10);
                 Box(g, bar, Panel, Panel);
                 using (var pen = new Pen(Line))
                     g.DrawLine(pen, bar.X + bar.Width / 2, bar.Y, bar.X + bar.Width / 2, bar.Bottom);
-                if (sent > 0)
+                if (c.Sent > 0)
                 {
                     using (var b = new SolidBrush(Blue))
-                        g.FillRectangle(b, bar.X, bar.Y, bar.Width * Math.Max(0, Math.Min(1, (sent - 1000) / 1000f)), bar.Height);
+                        g.FillRectangle(b, bar.X, bar.Y, bar.Width * Math.Max(0, Math.Min(1, (c.Sent - 1000) / 1000f)), bar.Height);
                 }
-                DrawText(g, sent > 0 ? sent.ToString() : "--", _text, ForeColor, colX[4], y);
-                DrawText(g, ac > 0 ? ac.ToString() : "--", _text, ac > 0 && Math.Abs(ac - sent) <= 10 ? GreenText : Muted, colX[5], y);
+                DrawText(g, c.Sent > 0 ? c.Sent.ToString() : "--", _text, ForeColor, colX[4], y);
+
+                // Matching only matters for a handover; preflight ticks off movements
+                var acColor = !s.Handover || c.Aircraft <= 0 || c.Sent <= 0 ? Muted : c.Match ? GreenText : AmberText;
+                DrawText(g, c.Aircraft > 0 ? c.Aircraft.ToString() : "--", _text, acColor, colX[5], y);
+                if (!s.Handover)
+                {
+                    if (c.IsModeSwitch)
+                    {
+                        bool allModes = s.Positions != null && s.Positions.All(p => p.Seen);
+                        DrawText(g, "below", _text, allModes ? GreenText : Muted, colX[6], y);
+                    }
+                    else
+                    {
+                        DrawText(g, "▼", _text, c.SeenLow ? GreenText : Line, colX[6], y);
+                        DrawText(g, "▲", _text, c.SeenHigh ? GreenText : Line, colX[6] + 18, y);
+                    }
+                }
                 y += 26;
             }
-            DrawText(g, "Aircraft = RC_CHANNELS as the autopilot reports it, to check the override is getting through.", _text, Muted, rightX, y + 2);
 
-            if (!hasModeSwitch)
+            if (!s.HasModeSwitch)
             {
                 return;
             }
 
             // Mode switch
-            y += 34;
-            Heading(g, $"MODE SWITCH · CH{modeCh}", rightX, y);
+            y += 12;
+            Heading(g, $"MODE SWITCH · CH{s.ModeChannel}", rightX, y);
             y += 22;
-            var positions = ModePositions();
-            int switchPwm = Live ? Sent(modeCh) : Aircraft(modeCh);
+            int switchPwm = s.HasInput ? Sent(s.ModeChannel) : Ch(s.ModeChannel)?.Aircraft ?? 0;
+            int aircraftPwm = Ch(s.ModeChannel)?.Aircraft ?? 0;
             string switchMode = null;
-            if (positions == null)
+            if (s.Positions == null)
             {
                 DrawText(g, "Connect to the aircraft to read FLTMODE1-6.", _text, Muted, rightX, y);
                 y += 30;
@@ -356,53 +265,153 @@ namespace Carbonix.UI
             else
             {
                 int gap = 8;
-                int w = (rightW - gap * (positions.Count - 1)) / positions.Count;
-                for (int i = 0; i < positions.Count; i++)
+                int w = (rightW - gap * (s.Positions.Count - 1)) / s.Positions.Count;
+                for (int i = 0; i < s.Positions.Count; i++)
                 {
-                    var p = positions[i];
-                    bool on = switchPwm > 0 && p.Slots.Contains(SlotOf(switchPwm));
+                    var p = s.Positions[i];
+                    bool on = switchPwm > 0 && p.Slots.Contains(ControllerCheck.SlotOf(switchPwm));
                     if (on) switchMode = p.Mode;
                     var r = new Rectangle(rightX + i * (w + gap), y, w, 54);
                     Box(g, r, on ? BlueFill : Panel, on ? Blue : Line);
-                    string range = p.Lo <= ModeBounds[0] ? "≤ " + p.Hi : p.Hi >= ModeBounds[6] - 1 ? "≥ " + p.Lo : p.Lo + "-" + p.Hi;
+                    var bounds = ControllerCheck.ModeBounds;
+                    string range = p.Lo <= bounds[0] ? "≤ " + p.Hi : p.Hi >= bounds[6] - 1 ? "≥ " + p.Lo : p.Lo + "-" + p.Hi;
                     Centered(g, p.Mode, _big, on ? Color.White : ForeColor, new Rectangle(r.X, r.Y + 6, r.Width, 24));
                     Centered(g, range + " µs", _small, Muted, new Rectangle(r.X, r.Y + 31, r.Width, 18));
+                    if (s.Handover)
+                    {
+                        // Where the other station has the switch, to set ours to match
+                        if (aircraftPwm > 0 && p.Slots.Contains(ControllerCheck.SlotOf(aircraftPwm)))
+                            Centered(g, "▲ OTHER STATION", _small, Muted, new Rectangle(r.X, r.Bottom + 2, r.Width, 16));
+                    }
+                    else
+                    {
+                        Centered(g, p.Seen ? "✓ CHECKED" : "NOT YET SEEN", _small, p.Seen ? GreenText : Muted, new Rectangle(r.X, r.Bottom + 2, r.Width, 16));
+                    }
                 }
-                y += 66;
+                y += 84;
             }
 
-            // Switch against the mode flown
-            string acMode = Linked ? _host.cs.mode : null;
+            // Handover only: the switch against where the other station has its switch.
+            // The mode flown doesn't matter, as the overrides take over from it.
+            if (!s.Handover)
+            {
+                return;
+            }
+            var modeCh = Ch(s.ModeChannel);
+            string otherMode = aircraftPwm > 0 && s.Positions != null
+                ? s.Positions.FirstOrDefault(p => p.Slots.Contains(ControllerCheck.SlotOf(aircraftPwm)))?.Mode
+                : null;
             Color fill = Panel, fore = ForeColor;
             string title, body;
-            if (!Live)
+            if (!s.HasInput)
             {
                 title = "No controller input";
-                body = acMode != null ? $"Aircraft is in {acMode}. Connect a controller to see the switch." : "Connect a controller to see the switch.";
+                body = otherMode != null ? $"The other station's switch is in {otherMode}." : "Plug in a controller to see the switch.";
             }
-            else if (acMode == null)
+            else if (aircraftPwm <= 0)
             {
-                title = "No aircraft link";
-                body = switchMode != null ? $"The switch reads {switchMode}." : "Connect to the aircraft to compare the switch with the mode flown.";
+                title = "No RC from the aircraft";
+                body = "The other station's switch position isn't known yet.";
             }
-            else if (switchMode != null && string.Equals(switchMode, acMode, StringComparison.OrdinalIgnoreCase))
+            else if (modeCh?.Match == true)
             {
                 fill = GreenFill; fore = GreenText;
-                title = "Switch matches the aircraft: " + acMode;
-                body = "Safe to hand over: the switch agrees with the mode flown.";
+                title = "Switch matches the other station" + (otherMode != null ? ": " + otherMode : "");
+                body = "Connecting leaves the flight mode where it is.";
             }
             else
             {
                 fill = AmberFill; fore = AmberText;
-                title = $"Switch reads {switchMode ?? "?"}, aircraft is in {acMode}";
-                body = "The mode was changed from the GCS. The switch takes over again on its next change" +
-                    (hasRetrigger ? $", or flick the retrigger (CH{rt}) to apply {switchMode ?? "it"} now." : ".");
+                title = $"Switch reads {switchMode ?? "?"}, the other station's is in {otherMode ?? "?"}";
+                body = $"Move the switch to {otherMode ?? "match"} before connecting.";
             }
             var cmp = new Rectangle(rightX, y, rightW, 62);
             Box(g, cmp, fill, fill);
             DrawText(g, title, _bold, fore, cmp.X + 10, cmp.Y + 8);
             using (var b = new SolidBrush(fore))
                 g.DrawString(body, _text, b, new RectangleF(cmp.X + 10, cmp.Y + 28, cmp.Width - 20, 32));
+        }
+
+        static int ChannelFor(ControllerCheckState s, string function, int fallback)
+        {
+            return s.Channels.FirstOrDefault(c => c.Function == function)?.Channel ?? fallback;
+        }
+
+        /// <summary>
+        /// The handover match, or the preflight progress: every stick seen at both ends
+        /// and every mode seen, with the aircraft following.
+        /// </summary>
+        void DrawCheck(Graphics g, ControllerCheckState s, Rectangle r)
+        {
+            _restartBounds = Rectangle.Empty;
+            Color fill = Panel, fore = ForeColor;
+            string heading = s.Handover ? "HANDOVER" : "PREFLIGHT CHECK";
+            string title, body;
+            if (!s.HasInput)
+            {
+                title = "No controller input";
+                body = "Plug in a controller with a profile to check it against the aircraft.";
+            }
+            else if (!s.Linked)
+            {
+                title = "No aircraft link";
+                body = "Connect to the aircraft to check the controller against its RC.";
+            }
+            else if (!s.AircraftRc)
+            {
+                title = "No RC from the aircraft";
+                body = "The aircraft isn't reporting its RC channels.";
+            }
+            else if (s.Handover)
+            {
+                var differ = s.Differ;
+                if (s.Connected)
+                {
+                    title = "Connected while another station sends RC";
+                    body = "Both stations are overriding. The other station can now disconnect.";
+                }
+                else if (differ.Count == 0)
+                {
+                    fill = GreenFill; fore = GreenText;
+                    title = "Matches the other station: ready to connect";
+                    body = "Every channel agrees with its overrides, so connecting moves nothing. Then the other station disconnects.";
+                }
+                else
+                {
+                    fill = AmberFill; fore = AmberText;
+                    title = "Match the other station to connect";
+                    body = "Connect is blocked until these match: " + string.Join(", ", differ.Select(c => $"CH{c.Channel} {c.Function}")) + ".";
+                }
+            }
+            else if (s.PreflightPassed)
+            {
+                fill = GreenFill; fore = GreenText;
+                title = "Preflight checks passed";
+                body = s.Connected
+                    ? "Every stick reached both ends and every mode was seen, with the aircraft following our overrides."
+                    : "Every stick reached both ends and every mode was seen, with the aircraft following its own radio. Connect and repeat them.";
+            }
+            else
+            {
+                title = $"{s.ChecksDone} of {s.ChecksTotal} checked";
+                body = "Move each stick to both ends and select each flight mode. Each is ticked once the aircraft follows it.";
+                if (s.HasModeSwitch && s.Positions == null)
+                    body += " The flight modes need the aircraft's parameters.";
+            }
+
+            Box(g, r, fill, fill);
+            var headingColor = fore == ForeColor ? Muted : fore;
+            DrawText(g, heading, _small, headingColor, r.X + 10, r.Y + 8);
+            if (!s.Handover && s.HasInput)
+            {
+                const string restart = "Restart";
+                var size = g.MeasureString(restart, _small);
+                _restartBounds = new Rectangle((int)(r.Right - 10 - size.Width), r.Y + 6, (int)size.Width + 2, (int)size.Height + 4);
+                DrawText(g, restart, _small, headingColor, _restartBounds.X, r.Y + 8);
+            }
+            DrawText(g, title, _bold, fore, r.X + 10, r.Y + 24);
+            using (var b = new SolidBrush(fore))
+                g.DrawString(body, _text, b, new RectangleF(r.X + 10, r.Y + 46, r.Width - 20, r.Height - 50));
         }
 
         void Heading(Graphics g, string text, int x, int y) => DrawText(g, text, _small, Muted, x, y);
@@ -428,7 +437,7 @@ namespace Carbonix.UI
                 g.DrawRectangle(p, r);
         }
 
-        void Stick(Graphics g, Rectangle r, float x, float y, string label)
+        void Stick(Graphics g, ControllerCheckState s, Rectangle r, float x, float y, string label)
         {
             Box(g, r, Panel, Line);
             using (var p = new Pen(Line))
@@ -438,7 +447,7 @@ namespace Carbonix.UI
             }
             float cx = r.X + r.Width / 2f + x * (r.Width / 2f - 8);
             float cy = r.Y + r.Height / 2f - y * (r.Height / 2f - 8);
-            using (var b = new SolidBrush(Live ? Blue : Muted))
+            using (var b = new SolidBrush(s.HasInput ? Blue : Muted))
                 g.FillEllipse(b, cx - 7, cy - 7, 14, 14);
             Centered(g, label, _text, Muted, new Rectangle(r.X - 10, r.Bottom + 4, r.Width + 20, 20));
         }
@@ -449,6 +458,7 @@ namespace Carbonix.UI
             {
                 _timer.Dispose();
                 _controllers.Dispose();
+                _titleFont.Dispose();
                 _small.Dispose();
                 _text.Dispose();
                 _bold.Dispose();

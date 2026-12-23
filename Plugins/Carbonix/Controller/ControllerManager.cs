@@ -70,6 +70,12 @@ namespace Carbonix.Controller
         public JoystickProfile LostProfile { get; private set; }
         public DateTime LostUtc { get; private set; }
 
+        /// <summary>
+        /// Says why a controller may not connect yet, or null if it may; the flag is
+        /// true for auto connect. Asked before every connect.
+        /// </summary>
+        public Func<AttachedController, bool, string> ConnectGate { get; set; }
+
         /// <summary>Why the last connect failed; null once one succeeds.</summary>
         public string ConnectProblem { get; private set; }
 
@@ -156,7 +162,7 @@ namespace Carbonix.Controller
                     var candidate = Attached(devices)
                         .Where(a => LostProfile == null || a.Profile == LostProfile)
                         .FirstOrDefault(a => !FailedRecently(a));
-                    if (candidate != null)
+                    if (candidate != null && ConnectGate?.Invoke(candidate, true) == null)
                     {
                         Connect(candidate);
                     }
@@ -274,6 +280,14 @@ namespace Carbonix.Controller
         {
             lock (_lock)
             {
+                // Not a failure: shown live by the caller, and allowed as soon as it clears
+                var block = ConnectGate?.Invoke(controller, false);
+                if (block != null)
+                {
+                    log.Warn("Not connecting " + controller.Device + ": " + block);
+                    return false;
+                }
+
                 var problem = TryConnect(controller);
                 if (problem == null)
                 {
@@ -411,7 +425,7 @@ namespace Carbonix.Controller
             Active = null;
         }
 
-        static void ApplyProfile(JoystickBase joy, JoystickProfile profile)
+        public static void ApplyProfile(JoystickBase joy, JoystickProfile profile)
         {
             // The constructor loads whatever XML Mission Planner has on disk. Clear all
             // of it so only the profile is mapped.
@@ -420,9 +434,11 @@ namespace Carbonix.Controller
                 joy.setChannel(ch, joystickaxis.None, false, 0);
             }
 
+            // Connecting refuses a profile with a bad entry; anything else just skips it
             foreach (var axis in profile.axes ?? new List<JoystickAxisMap>())
             {
-                joy.setChannel(axis.channel, ParseAxis(axis.axis).Value, axis.reverse, axis.expo);
+                if (axis != null && axis.channel >= 1 && axis.channel <= MaxChannel && ParseAxis(axis.axis) is joystickaxis parsed)
+                    joy.setChannel(axis.channel, parsed, axis.reverse, axis.expo);
             }
         }
 
