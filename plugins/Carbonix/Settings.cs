@@ -20,7 +20,6 @@ namespace Carbonix
         public List<string> fpmap_menu_maptool_allow;
         public List<string> pilot_locations;
         public List<string> fdmap_baselayer_allow;
-        public string controller;
         public bool joystick_autoconnect;
         public List<JoystickProfile> joystick_profiles;
         public string weather_api_key;
@@ -90,7 +89,6 @@ namespace Carbonix
                 "GoogleTerrainMapProvider",
                 "EmptyProvider"
             };
-            controller = "Radiomaster GX12 Joystick";
             joystick_autoconnect = true;
             // Matched on the controller's USB product string, or the name Windows
             // reports when that can't be read. When more than one is plugged in,

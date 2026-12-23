@@ -2,7 +2,6 @@ using log4net;
 using MissionPlanner.Plugin;
 using MissionPlanner.ArduPilot.Mavlink;
 using MissionPlanner.ArduPilot;
-using MissionPlanner.Joystick;
 using System.Reflection;
 using System.Collections.Generic;
 using Newtonsoft.Json;
@@ -18,6 +17,7 @@ using MissionPlanner.GCSViews.ConfigurationView;
 using System.Linq;
 using System.Text.RegularExpressions;
 using Carbonix.CAS;
+using Carbonix.Controller;
 using Carbonix.GDL90;
 using Carbonix.UI;
 using Carbonix.MapTiles;
@@ -44,11 +44,8 @@ namespace Carbonix
 
         public TakeoffTab tabTakeoff;
 
-        // Reference to controller menu button so text can be changed to indicate connection status
-        ToolStripButton controllerMenu;
-
-        // Time to attempt autoconnect of joystick, 5 seconds after plugin load
-        DateTime controller_autoconnect_time = DateTime.MaxValue;
+        // USB controller connection, and its block in the main menu
+        ControllerCoordinator _controller;
 
         CarbonixWarningEngine _warningEngine;
         SpeechWarningConsumer _speechConsumer;
@@ -93,11 +90,7 @@ namespace Carbonix
             // Add custom controller menu button to the main menu
             if (aircraft_settings.use_joystick)
             {
-                SetupController();
-
-                // Can't autoconnect in SetupController() because it causes a deadlock for some reason
-                // TODO: Figure out why, and fix that instead of this hack
-                controller_autoconnect_time = DateTime.Now + TimeSpan.FromSeconds(5);
+                _controller = new ControllerCoordinator(Host, settings);
             }
 
             // Remove unnecessary UI Elements
@@ -182,60 +175,20 @@ namespace Carbonix
             _weather?.Dispose();
             _gdl90?.Dispose();
             _mappin?.Dispose();
+            _controller?.Dispose();
 
             return true;
         }
 
         bool last_arm_state = false; // Used to detect rising edge from disarm to arm
         DateTime last_weather_report = DateTime.MinValue; // Last time the station report went to the log
-        bool last_controller_state = false; // Used to detect change in controller connection
         string last_firmware_version = ""; // Used to prevent unecessary repeated regex parsing (probably unnecessary optimization, but whatever)
         bool has_warned_firmware = false; // We only need to pop up a firmware warning once per session
         public override bool Loop()
         {
-            // See if it's time to autoconnect the joystick
-            bool controller_state = (MissionPlanner.MainV2.joystick?.enabled == true);
-            if (DateTime.Now > controller_autoconnect_time)
-            {
-                controller_autoconnect_time = DateTime.MaxValue;
-                if (!controller_state)
-                {
-                    var joy = JoystickBase.Create(() => Host.comPort);
-
-                    if (joy.start(settings.controller))
-                    {
-                        MissionPlanner.MainV2.joystick = joy;
-                        MissionPlanner.MainV2.joystick.enabled = true;
-                    }
-                    else
-                    {
-                        log.Warn("Failed to start " + settings.controller);
-                    }
-                }
-            }
-
-            // Update the controller menu button text to indicate whether the controller is connected
-            if(controllerMenu != null)
-            {
-                if (!last_controller_state && controller_state)
-                {
-                    Host.MainForm.MainMenu.Invoke((MethodInvoker)delegate
-                    {
-                        controllerMenu.Text = "Controller\nConnected";
-                        controllerMenu.Invalidate();
-                    });
-                    last_controller_state = true;
-                }
-                else if (last_controller_state && !controller_state)
-                {
-                    Host.MainForm.MainMenu.Invoke((MethodInvoker)delegate
-                    {
-                        controllerMenu.Text = "Controller\nDisconnected";
-                        controllerMenu.Invalidate();
-                    });
-                    last_controller_state = false;
-                }
-            }
+            // Connected here rather than in Loaded(), where it deadlocks: the joystick
+            // captures the UI thread's context there.
+            _controller?.Tick();
 
             // Update the weather data on the Records tab if necessary
             tabRecords.UpdateMETAR();
@@ -518,37 +471,6 @@ namespace Carbonix
 
             // refilter the display list based on user selection
             Host.MainForm.FlightData.updateDisplayView();
-        }
-
-        private void SetupController()
-        {
-            // Add controller menu button to top menu
-            controllerMenu = new ToolStripButton("Controller\nDisconnected");
-            controllerMenu.Click += (s, e) =>
-            {
-                new JoystickSetup().ShowUserControl();
-            };
-            controllerMenu.Font = new System.Drawing.Font(controllerMenu.Font.FontFamily, 12);
-            controllerMenu.AutoSize = false;
-            controllerMenu.Height = Host.MainForm.MainMenu.Height;
-            controllerMenu.Width = 120;
-            ThemeManager.ApplyThemeTo(controllerMenu);
-
-            Host.MainForm.MainMenu.Items.Add(controllerMenu);
-
-            // Use some hacky BS to hide the "disable joystick" button
-            // This stupid button pops up under the wind indicator, and simply hiding it is unreliable,
-            // because it gets unhidden when you enter and leave the embedded FlightPlanView from the
-            // right-click menu. This button really should get removed from stock Mission Planner.
-            var but_disablejoystick = Host.MainForm.FlightData.GetType().GetField("but_disablejoystick", BindingFlags.NonPublic | BindingFlags.Instance);
-            if (but_disablejoystick?.GetValue(Host.MainForm.FlightData) is MyButton button)
-            {
-                button.Width = 0;
-            }
-
-            // Disable No RC Receiver messages when using joystick
-            // We will do some additional handling of that message ourselves
-            Host.config["norcreceiver"] = "true";
         }
 
         private void CleanUI()
