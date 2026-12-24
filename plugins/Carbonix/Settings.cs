@@ -1,3 +1,4 @@
+using MissionPlanner.Joystick;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Converters;
 using System;
@@ -18,7 +19,8 @@ namespace Carbonix
         public List<string> fpmap_menu_maptool_allow;
         public List<string> pilot_locations;
         public List<string> fdmap_baselayer_allow;
-        public string controller;
+        public bool joystick_autoconnect;
+        public List<JoystickProfile> joystick_profiles;
         public string weather_api_key;
         public int weather_station_udp_port;
         public int weather_station_log_minutes;
@@ -86,7 +88,17 @@ namespace Carbonix
                 "GoogleTerrainMapProvider",
                 "EmptyProvider"
             };
-            controller = "Radiomaster GX12 Joystick";
+            // Only the default for a new install: after that the last setting is kept
+            // in Mission Planner's config
+            joystick_autoconnect = false;
+            // Matched on the controller's USB product string, or the name Windows
+            // reports when that can't be read. When more than one is plugged in,
+            // auto connect takes the first in this list.
+            joystick_profiles = new List<JoystickProfile>()
+            {
+                new JoystickProfile() { name = "GX12", device = "Radiomaster GX12 Joystick", axes = GroundControllerAxes() },
+                new JoystickProfile() { name = "vJoy", device = "vJoy - Virtual Joystick", sim_only = true, axes = VJoyAxes() },
+            };
             /*
             It is shockingly difficult to handle this API key the "right way" in
             C#. Getting an environment variable at compile-time is not
@@ -120,6 +132,35 @@ namespace Carbonix
             {
                 "CXRPAS1",
                 "CXRPAS2",
+            };
+        }
+
+        // Ottano/Volanti RC layout: sticks on 1-4, the 3-position mode switch on
+        // FLTMODE_CH (8) and the mode switch re-read (RC9_OPTION 96) on 9.
+        static List<JoystickAxisMap> GroundControllerAxes()
+        {
+            return new List<JoystickAxisMap>()
+            {
+                new JoystickAxisMap() { channel = 1, axis = nameof(joystickaxis.X) },
+                new JoystickAxisMap() { channel = 2, axis = nameof(joystickaxis.Y) },
+                new JoystickAxisMap() { channel = 3, axis = nameof(joystickaxis.Z) },
+                new JoystickAxisMap() { channel = 4, axis = nameof(joystickaxis.Rx) },
+                new JoystickAxisMap() { channel = 8, axis = nameof(joystickaxis.Ry) },
+                new JoystickAxisMap() { channel = 9, axis = nameof(joystickaxis.Rz) },
+            };
+        }
+
+        // Sticks only, as modes are changed from the GCS in SITL. Throttle is on Rx
+        // because the vJoy feeder starts Rx at its bottom and Z at its middle, so only
+        // the throttle needs touching for an engine run-up.
+        static List<JoystickAxisMap> VJoyAxes()
+        {
+            return new List<JoystickAxisMap>()
+            {
+                new JoystickAxisMap() { channel = 1, axis = nameof(joystickaxis.X) },
+                new JoystickAxisMap() { channel = 2, axis = nameof(joystickaxis.Y), reverse = true },
+                new JoystickAxisMap() { channel = 3, axis = nameof(joystickaxis.Rx) },
+                new JoystickAxisMap() { channel = 4, axis = nameof(joystickaxis.Z) },
             };
         }
     }
@@ -278,6 +319,29 @@ namespace Carbonix
                 throw new Exception("Unknown aircraft: " + aircraft.ToString());
             }
         }
+    }
+
+    public class JoystickProfile
+    {
+        // Short name for the main menu
+        public string name;
+        public string device;
+        // Only connects while linked to a SITL. vJoy is always plugged in once its
+        // driver is installed, so without this it could take over a real aircraft.
+        public bool sim_only;
+        // No buttons, on purpose: the controller only ever sends RC
+        public List<JoystickAxisMap> axes;
+    }
+
+    public class JoystickAxisMap
+    {
+        // RC channel, from 1
+        public int channel;
+        // A joystickaxis name. Kept as text so a typo stops only this profile from
+        // connecting, rather than failing the whole settings file.
+        public string axis;
+        public bool reverse;
+        public int expo;
     }
 
     public class NumberViewSettings
